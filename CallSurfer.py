@@ -4,6 +4,12 @@ import time
 import glob
 import win32com.client
 
+import math
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import pythoncom
+
 # ================== 默认配置（可在此修改） ==================
 # 开关：True = 使用脚本(py文件)所在目录；False = 使用下面的自定义目录
 USE_SCRIPT_DIR = True
@@ -23,6 +29,10 @@ else:
     OUTPUT_DIR = os.path.abspath(CUSTOM_OUTPUT_DIR)
 
 SurferPath = r"D:\Golden Software\Surfer 15\Surfer.exe"
+SURFER_PROG_ID = "Surfer.Application.2"
+SURFER_VISIBLE = False
+SURFER_FALLBACK_PATH = r"C:\Program Files (x86)\Golden Software\Surfer 15\Surfer.exe"
+SURFER_VAR_LINEAR = 3  # Surfer 15 类型库中的 srfVarLinear
 START_INDEX = 1
 END_INDEX = 3
 TARGET_SPACING = 5.0
@@ -91,22 +101,6 @@ INTERP_ALGORITHMS = {
     "triangulation": 9, "linear": 9,
 }
 
-# 克里金专用：第 34 位 KrigVariogram 需要 VarioComponent 对象。
-# 实测结论（vario_probe.py 在 Surfer 15.03.307 上跑出来的）：
-#   · 传 None / 空元组 / 列表 / 用一个"容器"包起来 → 全部报
-#     「需要一个 VarioComponent 一维数组对象」或「…数组对象」
-#   · 用 app.NewVarioComponent(模型, 幂) 造出的**单个对象直接传** → 成功写出 2476924 字节网格
-# 所以这里运行时用 app.NewVarioComponent(KRIG_MODEL, KRIG_POWER) 造对象。
-# 说明：这两个参数的语义是从报错里反推的（参数1/2 未做 >1.17e-38 校验，参数3 起才要求正浮点），
-# 实测 2 个参数能成功建对象，但**变差模型类型是否正确我没有独立验证**，
-# 所以仍保留 INTERP_FALLBACK_ALGORITHM 兜底；觉得克里金结果可疑就换成 "三角网"。
-KRIG_MODEL = 1        # 变差模型：1=线性（最常用）；其他取值见 Surfer 变差模型枚举
-KRIG_POWER = 1.0      # 幂次（线性模型用 1.0）
-
-# 克里金没产出网格时的兜底算法（默认 9 = 三角网线性插值）。
-# 这样即使克里金变差模型还没配好，整条流水线也能先跑通；设为 0/None 可关闭兜底。
-INTERP_FALLBACK_ALGORITHM = 9
-
 # 说明：原代码写的是 hasattr(app,'srfLinearTriangle')，而本机 Surfer 15 没有这个属性，
 # 会退化成 2（克里金）；现在改为由 INTERP_METHOD 显式指定，默认克里金。
 # ==============================================================
@@ -167,131 +161,20 @@ def get_data_range(dat_path):
 
 
 def grid_data(dat_path, grd_path, app, spacing=TARGET_SPACING):
-    """网格化：线性三角网，间距≈spacing"""
-    try:
-        # 新增：旧网格还在就先删掉。Surfer 覆盖已存在的网格容易失败，
-        # 而这一步的失败正好会表现为后面白化"找不到输入网格"。
-        if BLANK_DELETE_OUT_FIRST and os.path.exists(grd_path):
-            try:
-                os.remove(grd_path)
-                print(f"已删除旧网格：{grd_path}")
-            except OSError as e:
-                print(f"警告：旧网格无法删除（可能被占用）：{grd_path} -> {e}")
-
-        xmin, xmax, ymin, ymax = get_data_range(dat_path)
-        num_cols = max(2, int(round((xmax - xmin) / spacing)) + 1)
-        num_rows = max(2, int(round((ymax - ymin) / spacing)) + 1)
-        # 插值方法由开头的 INTERP_METHOD 决定（默认克里金），支持中文名或直接填枚举号。
-        if isinstance(INTERP_METHOD, int):
-            alg = INTERP_METHOD
-        else:
-            key = str(INTERP_METHOD).strip().lower().replace(" ", "")
-            alg = INTERP_ALGORITHMS.get(key)
-            if alg is None:
-                raise ValueError(
-                    f"INTERP_METHOD 无法识别：{INTERP_METHOD!r}，"
-                    f"请用 INTERP_ALGORITHMS 里的名字或直接填枚举数字")
-        print(f"插值方法：{INTERP_METHOD} (Algorithm={alg})")
-
-        # 根因（由 surfer_api_probe.py 查到的真实签名确认）：
-        #   Surfer 15 的 GridData 有 57 个参数，OutGrid 在第 50 位、OutFmt 在第 51 位，
-        #   而且它返回布尔值（不返回网格对象）。
-        #   原来的 app.GridData(..., OutGrid=grd_path) 只给了 16 个位置参数，
-        #   第 50 位的 OutGrid 是空的，所以 Surfer 只建了内存网格、从不落盘，
-        #   后面白化才报"找不到 xxx.grd"。
-        # 修法：按位置把 grd_path 放到第 50 位。
-        gridded = False
-        try:
-            gargs = [None] * 50              # 位置 1..50，未给的走 Surfer 默认值
-            gargs[0] = dat_path              #  1 DataFile
-            gargs[1] = 1                     #  2 xCol
-            gargs[2] = 2                     #  3 yCol
-            gargs[3] = 3                     #  4 zCol
-            gargs[8] = num_cols              #  9 NumCols
-            gargs[9] = num_rows              # 10 NumRows
-            gargs[10] = xmin                 # 11 xMin
-            gargs[11] = xmax                 # 12 xMax
-            gargs[12] = ymin                 # 13 yMin
-            gargs[13] = ymax                 # 14 yMax
-            gargs[14] = alg                  # 15 Algorithm
-            gargs[15] = False                # 16 ShowReport
-            if alg == 2:
-                # 34 KrigVariogram：克里金必须给 VarioComponent 对象（实测：单个对象即可，
-                # 包成元组/列表反而会被拒）。用 NewVarioComponent(模型, 幂) 现场造。
-                try:
-                    gargs[33] = app.NewVarioComponent(KRIG_MODEL, KRIG_POWER)
-                    print(f"  克里金变差组件：NewVarioComponent({KRIG_MODEL}, {KRIG_POWER})")
-                except Exception as e:
-                    print(f"  克里金变差组件创建失败：{e}")
-            gargs[49] = grd_path             # 50 OutGrid ← 关键就是这一位
-            ok = app.GridData(*gargs)
-            gridded = True
-            print(f"  GridData 返回：{ok!r}（第 50 位 OutGrid={grd_path}）")
-        except Exception as e:
-            print(f"  GridData 调用失败：{e}")
-
-        # 备用：连带把 OutFmt 放在第 51 位再试一次
-        if not gridded or not os.path.exists(grd_path):
-            try:
-                gargs2 = list(gargs) + [GRID_OUT_FMT]
-                ok2 = app.GridData(*gargs2)
-                gridded = True
-                print(f"  GridData(含 OutFmt) 返回：{ok2!r}")
-            except Exception as e:
-                print(f"  GridData(含 OutFmt) 调用失败：{e}")
-
-        # 末路备用：换 GridData2，并把 OutGrid 放到它的第 50 位、OutFmt 放第 51 位
-        # （GridData2 在 34 位同样要求 VarioComponent，MiniCurvature 不受影响，
-        #   所以这里只作为最后的保险，不给就跳过）
-        if not gridded or not os.path.exists(grd_path):
-            try:
-                gargs3 = [None] * 51
-                gargs3[0] = dat_path
-                gargs3[1] = 1
-                gargs3[2] = 2
-                gargs3[3] = 3
-                gargs3[8] = num_cols
-                gargs3[9] = num_rows
-                gargs3[10] = xmin
-                gargs3[11] = xmax
-                gargs3[12] = ymin
-                gargs3[13] = ymax
-                gargs3[14] = alg
-                gargs3[15] = False
-                gargs3[49] = grd_path
-                gargs3[50] = GRID_OUT_FMT
-                ok3 = app.GridData2(*gargs3)
-                gridded = True
-                print(f"  GridData2(位置版) 返回：{ok3!r}")
-            except Exception as e:
-                print(f"  GridData2(位置版) 调用失败：{e}")
-
-        actual_x = (xmax - xmin) / (num_cols - 1)
-        actual_y = (ymax - ymin) / (num_rows - 1)
-        print(f"网格化已提交：{dat_path} -> {grd_path} (实际间距 X={actual_x:.4f}, Y={actual_y:.4f})")
-        # 新增：确认 Surfer 真的写出了文件（原脚本只信返回值）
-        trace_file("网格化产物", grd_path)
-
-        # 新增：克里金失败时自动退回三角网，先让流水线跑通（克里金变差模型仍在调试中）
-        if not os.path.exists(grd_path) and alg == 2 and INTERP_FALLBACK_ALGORITHM:
-            print(f"克里金未产出网格，自动退回三角网(Algorithm={INTERP_FALLBACK_ALGORITHM}) 重试一次")
-            gargs[14] = INTERP_FALLBACK_ALGORITHM
-            gargs[33] = None
-            try:
-                ok_fb = app.GridData(*gargs)
-                print(f"  退回后 GridData 返回：{ok_fb!r}")
-            except Exception as e:
-                print(f"  退回三角网也失败：{e}")
-            trace_file("网格化产物", grd_path)
-
-        if not os.path.exists(grd_path):
-            raise RuntimeError(
-                f"Surfer 未生成网格文件：{grd_path}\n"
-                f"        第 50 位 OutGrid 已按本机真实签名传入，仍未落盘，"
-                f"请把上面网格化段落里的每一行（含插值方法与报错）原样发出来。")
-    except Exception as e:
-        print(f"网格化失败 {dat_path}: {e}")
-        raise
+    """按配置调用 Surfer 网格化，失败交由批次流程处理。"""
+    xmin, xmax, ymin, ymax = get_data_range(dat_path)
+    num_cols, actual_x = grid_geometry(xmin, xmax, spacing)
+    num_rows, actual_y = grid_geometry(ymin, ymax, spacing)
+    alg = INTERP_METHOD
+    if not isinstance(alg, int):
+        key = str(alg).strip().lower().replace(" ", "")
+        alg = INTERP_ALGORITHMS.get(key)
+    if alg is None:
+        raise ValueError(f"无法识别网格化算法：{INTERP_METHOD!r}")
+    print(f"插值方法：{INTERP_METHOD} (Algorithm={alg})")
+    write_grid(app, dat_path, grd_path, (1, 2, 3), alg,
+               (xmin, xmax, ymin, ymax), (num_cols, num_rows))
+    print(f"网格化完成：{grd_path}（实际间距 X={actual_x:.4f}, Y={actual_y:.4f}）")
 
 
 def blank_grid(grd_in, bln_path, grd_out, app):
@@ -360,34 +243,83 @@ def create_plot(grd_path, bln_path, srf_path, app):
 
 
 def start_surfer():
-    """启动 Surfer 并返回 COM 对象"""
+    """连接 Surfer，必要时按原脚本方式启动后重试。"""
+    executable = SurferPath
     try:
-        app = win32com.client.Dispatch("Surfer.Application.2")
-        app.Visible = False
-        return app
-    except:
-        pass
+        app = win32com.client.Dispatch(SURFER_PROG_ID)
+    except pythoncom.com_error:
+        path = Path(executable)
+        if not path.is_file():
+            path = Path(SURFER_FALLBACK_PATH)
+        if not path.is_file():
+            raise FileNotFoundError(f"找不到 Surfer.exe：{executable} 或 {path}")
+        subprocess.Popen([str(path), "/i"], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+        time.sleep(3)
+        for attempt in range(5):
+            try:
+                app = win32com.client.GetActiveObject(SURFER_PROG_ID)
+                break
+            except pythoncom.com_error as error:
+                if attempt == 4:
+                    raise RuntimeError(f"无法连接到 Surfer：{error}") from error
+                time.sleep(1)
+    app.Visible = SURFER_VISIBLE
+    return app
 
-    surf_exe = SurferPath
-    if not os.path.exists(surf_exe):
-        alt_path = r"C:\Program Files (x86)\Golden Software\Surfer 15\Surfer.exe"
-        if os.path.exists(alt_path):
-            surf_exe = alt_path
-        else:
-            raise FileNotFoundError("找不到 Surfer.exe，请修改 SurferPath 变量")
 
-    subprocess.Popen([surf_exe, "/i"], shell=False,
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(3)
+def grid_geometry(lower, upper, spacing):
+    width = upper - lower
+    if not math.isfinite(width) or width <= 0:
+        raise ValueError("网格最大值必须大于最小值，且范围必须有限")
+    # 两端都放置节点，间隔数取最接近目标间距的整数。
+    ratio = width / spacing
+    if not math.isfinite(ratio) or ratio >= 2147483646.5:
+        raise ValueError("网格节点数超出 Surfer 允许的整数范围")
+    intervals = max(1, math.floor(ratio + 0.5))
+    return intervals + 1, width / intervals
 
-    for _ in range(5):
-        try:
-            app = win32com.client.GetActiveObject("Surfer.Application.2")
-            app.Visible = False
-            return app
-        except:
-            time.sleep(1)
-    raise Exception("无法连接到 Surfer，请确认 Surfer 已启动")
+
+def write_grid(app, source, target, columns, algorithm, bounds, dimensions):
+    """调用 Surfer 15，并在成功后替换目标网格。"""
+    target = Path(target).resolve()
+    with TemporaryDirectory(dir=target.parent) as folder:
+        staged = Path(folder) / "grid.grd"
+        # 可选参数默认由 Surfer 处理。
+        args = [pythoncom.Missing] * 51
+        args[:4] = [str(Path(source).resolve()), *columns]
+        args[8:16] = [*dimensions, *bounds, algorithm, False]
+        args[49:51] = [str(staged), GRID_OUT_FMT]
+        if algorithm == 2:
+            # Surfer 15 可能返回 True 却不落盘。显式传入原生线性变差组件，
+            # 与界面默认模型一致。Param1 是线性斜率。
+            args[33] = app.NewVarioComponent(SURFER_VAR_LINEAR, 1.0)
+        diagnostics = []
+        for omitted in (pythoncom.Missing, None):
+            # Surfer 15 的旧 COM 接口也接受空 Variant。重试只改变缺省参数的传递方式。
+            call_args = [omitted if arg is pythoncom.Missing else arg for arg in args]
+            try:
+                result = app.GridData(*call_args)
+            except pythoncom.com_error as error:
+                diagnostics.append(f"{omitted!r}: {error}")
+            else:
+                if staged.is_file():
+                    with staged.open("rb") as grid:
+                        signature = grid.read(4)
+                    if signature == b"DSRB" and staged.stat().st_size > 4:
+                        # 以本次实际写出的 Surfer 7 网格为准。
+                        staged.replace(target)
+                        return
+                    diagnostics.append(f"{omitted!r}: 返回 {result!r}，网格头 {signature!r}")
+                else:
+                    diagnostics.append(f"{omitted!r}: 返回 {result!r}，未写出网格")
+            staged.unlink(missing_ok=True)
+
+        details = "；".join(diagnostics)
+        raise RuntimeError(
+            f"Surfer 未写出有效网格，列={columns}，范围={bounds}，"
+            f"节点={dimensions}；{details}"
+        )
 
 
 def export_dxf(srf_path, dxf_path, app, dat_path):
@@ -632,7 +564,11 @@ def main():
         print(f"     外边界：{xylin_bln}")
         print(f"     中间网格：{pmf_grd}")
 
-        grid_data(dat_file, pmf_grd, app)
+        try:
+            grid_data(dat_file, pmf_grd, app)
+        except Exception as error:
+            print(f"网格化失败：{dat_file}，算法 {INTERP_METHOD}，{error}")
+            continue
         blank_grid(pmf_grd, blank_bln, final_grd, app)
         create_plot(final_grd, xylin_bln, srf_file, app)
         export_dxf(srf_file, dxf_file, app, dat_file)
